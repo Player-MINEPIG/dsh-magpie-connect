@@ -115,6 +115,8 @@ Magpie 网关把资源库里的 MCP 服务聚合成一个 MCP 服务器。在 **
 只有网关声明支持图片的模型才能收图。如果给纯文本模型发图，会直接报错而不是静默丢弃。
 另外，图片需要通过 harness 的附件服务读取，在没有该服务的组合里也会失败。
 
+插件以内联 Base64 发送图片。DeepSeek Flash 单图最多 32 MiB，整次请求体最多 48 MiB；单边上限为 8192 像素，一次发送 15 张及以上时降为 4096 像素。GPT 视觉请求的总载荷上限为 512 MB。插件会为文本、工具和 Base64 编码预留空间，并在超出预算时缩图。路由组由网关选择实际模型；上传时的大小限制和入库时的缩图策略由 DSH 的 `attachment-local` 配置控制。[DeepSeek 视觉文档](https://api-docs.deepseek.com/guides/vision/) · [OpenAI 视觉文档](https://developers.openai.com/api/docs/guides/images-vision)
+
 ## 进阶用法
 
 ### 用配置文件代替设置页
