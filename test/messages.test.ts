@@ -106,15 +106,38 @@ test('contentHasImage detects retained images and ignores offloaded ones', () =>
   )
 })
 
-test('requestImageTarget fits large images into the pixel budget', () => {
-  assert.deepEqual(requestImageTarget({ attachmentId: 'a', mediaType: 'image/png', bytes: 1, width: 800, height: 600 }), {
-    width: 800,
-    height: 600,
-    maxBytes: 1048576,
-  })
-  const scaled = requestImageTarget({ attachmentId: 'a', mediaType: 'image/png', bytes: 1, width: 8000, height: 6000 })
-  assert.ok(scaled.width * scaled.height <= 2048 * 2048)
-  assert.ok(scaled.width < 8000)
+test('image requests use the selected route and count repeated images in the body budget', async () => {
+  const ref = { attachmentId: 'a', mediaType: 'image/png', bytes: 40 * 1024 ** 2, width: 12000, height: 6000 }
+  async function target(model: string, count: number) {
+    const messages: HarnessMessage[] = [{ role: 'user', content: Array.from({ length: count }, () => ({ type: 'image', attachment: ref })) }]
+    const targets: ReturnType<typeof requestImageTarget>[] = []
+    await toPiContextWithImages(options({ model, messages }), {
+      async readImageRequest(image, policy) {
+        targets.push(policy)
+        return fakeAttachments.readImageRequest(image)
+      },
+    })
+    assert.equal(targets.length, 1)
+    const [result] = targets
+    assert.ok(result)
+    assert.equal(result.maxBytes, result.maxImageBytes)
+    assert.equal(result.imageTargetBytes, result.maxImageBytes)
+    return result
+  }
+  const flash = await target('deepseek/deepseek-flash', 1)
+  assert.deepEqual([flash.width, flash.height, flash.maxImageBytes], [8192, 4096, 32 * 1024 ** 2])
+  for (const count of [14, 15]) {
+    const policy = await target('deepseek/deepseek-flash', count)
+    assert.equal(policy.width, count === 14 ? 8192 : 4096)
+    assert.ok(count * 4 * Math.ceil(policy.maxImageBytes / 3) < 48 * 1024 ** 2)
+  }
+  const gpt = await target('codex/gpt-6.2-sol', 1)
+  assert.equal(gpt.maxImageBytes, ref.bytes)
+  assert.ok(Math.ceil(gpt.width / 32) * Math.ceil(gpt.height / 32) <= 30_000)
+  assert.ok(gpt.width > 4096)
+  const group = await target('group/gpt-ds-eco', 1)
+  assert.deepEqual([group.width, group.height, group.maxImageBytes], [ref.width, ref.height, ref.bytes])
+  await assert.rejects(target('deepseek/deepseek-flash', 601), /600 images/)
 })
 
 test('image-aware conversion emits handle text plus image bytes', async () => {

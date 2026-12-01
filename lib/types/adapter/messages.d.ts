@@ -150,11 +150,7 @@ export interface PiContext {
 }
 /** Attachment service surface we consume (structural subset of dsh-attachment). */
 export interface AttachmentStore {
-    readImageRequest(ref: ImageAttachmentRef, target: {
-        width: number;
-        height: number;
-        maxBytes: number;
-    }, signal?: AbortSignal): Promise<{
+    readImageRequest(ref: ImageAttachmentRef, target: ReturnType<typeof requestImageTarget>, signal?: AbortSignal): Promise<{
         data: Uint8Array;
         mediaType: string;
         bytes: number;
@@ -170,19 +166,19 @@ export interface RequestImageVersion {
     height: number;
 }
 export declare function zeroUsage(): PiUsage;
-/** True when any message carries a retained (non-offloaded) image block. */
 export declare function contentHasImage(messages: readonly HarnessMessage[]): boolean;
-/** Request target for one attachment: fit within the pixel budget, cap bytes. */
-export declare function requestImageTarget(ref: ImageAttachmentRef): {
+export declare function requestImageTarget(ref: ImageAttachmentRef, edge?: number, byteLimit?: number, patchLimit?: number): {
+    maxBytes: number;
+    maxImageBytes: number;
+    imageTargetBytes: number;
     width: number;
     height: number;
-    maxBytes: number;
 };
 /**
  * Resolve every retained image to request bytes. Offloaded occurrences need
  * no bytes (placeholder text only) and are skipped here.
  */
-export declare function prepareRequestImages(messages: readonly HarnessMessage[], attachments: AttachmentStore, signal?: AbortSignal): Promise<Map<string, RequestImageVersion>>;
+export declare function prepareRequestImages(messages: readonly HarnessMessage[], attachments: AttachmentStore, signal?: AbortSignal, { model, system, tools }?: Pick<HarnessGenerateOptions, 'model' | 'system' | 'tools'>): Promise<Map<string, RequestImageVersion>>;
 /** User/tool-result content with images resolved to handle text + bytes. */
 export declare function userContentWithImages(blocks: HarnessBlock[], requestImages: Map<string, RequestImageVersion>): string | PiContentBlock[];
 /**

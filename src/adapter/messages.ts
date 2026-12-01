@@ -110,7 +110,7 @@ export interface PiContext {
 export interface AttachmentStore {
   readImageRequest(
     ref: ImageAttachmentRef,
-    target: { width: number; height: number; maxBytes: number },
+    target: ReturnType<typeof requestImageTarget>,
     signal?: AbortSignal,
   ): Promise<{ data: Uint8Array; mediaType: string; bytes: number; width: number; height: number }>
 }
@@ -123,8 +123,18 @@ export interface RequestImageVersion {
   height: number
 }
 
-const REQUEST_MAX_PIXELS = 2048 * 2048
-const REQUEST_MAX_BYTES = 1024 * 1024
+const MIB = 1024 * 1024
+
+function imageLimits(model: string, count: number) {
+  if (/^(?:deepseek\/)?deepseek-(?:flash|v4-flash-vision-exp)(?:-|$)/i.test(model)) {
+    return { bodyBytes: 48 * MIB, imageBytes: 32 * MIB, edge: count >= 15 ? 4096 : 8192, count: 600 }
+  }
+  if (/^(?:(?:codex|openai|vercel\/openai)\/)?gpt-/i.test(model)) {
+    return { bodyBytes: 512_000_000, imageBytes: Infinity, edge: 65535, count: 1500 }
+  }
+  // Group aliases can switch providers on each call. Magpie owns their limits.
+  return { bodyBytes: Infinity, imageBytes: Infinity, edge: Infinity, count: Infinity }
+}
 
 export function zeroUsage(): PiUsage {
   return {
@@ -147,24 +157,54 @@ function parseArguments(raw: string): Record<string, unknown> {
   }
 }
 
-/** True when any message carries a retained (non-offloaded) image block. */
-export function contentHasImage(messages: readonly HarnessMessage[]): boolean {
-  for (const message of messages) {
-    for (const block of message.content) {
-      if (block.type === 'image' && (block as { offloaded?: unknown }).offloaded !== true) return true
+/** Images that will actually be serialized, including repeated references on the wire. */
+function* retainedImages(messages: readonly HarnessMessage[]) {
+  function* inBlocks(blocks: readonly HarnessBlock[]): Generator<ImageAttachmentRef> {
+    for (const block of blocks) {
+      if (block.type === 'image') {
+        const image = block as Extract<HarnessBlock, { type: 'image' }>
+        if (!image.offloaded) yield image.attachment
+      }
     }
   }
-  return false
+  for (const message of messages) {
+    if (message.role !== 'user' && message.role !== 'tool') continue
+    yield* inBlocks(message.content)
+    if (message.role === 'user') {
+      for (const block of message.content) {
+        if (block.type === 'tool-result') yield* inBlocks((block as Extract<HarnessBlock, { type: 'tool-result' }>).content)
+      }
+    }
+  }
 }
 
-/** Request target for one attachment: fit within the pixel budget, cap bytes. */
-export function requestImageTarget(ref: ImageAttachmentRef): { width: number; height: number; maxBytes: number } {
-  const pixels = ref.width * ref.height
-  if (!(pixels > REQUEST_MAX_PIXELS) || !(ref.width > 0 && ref.height > 0)) {
-    return { width: ref.width, height: ref.height, maxBytes: REQUEST_MAX_BYTES }
+export function contentHasImage(messages: readonly HarnessMessage[]): boolean {
+  return !retainedImages(messages).next().done
+}
+
+export function requestImageTarget(ref: ImageAttachmentRef, edge = Infinity, byteLimit = ref.bytes, patchLimit?: number) {
+  const longSide = Math.max(ref.width, ref.height)
+  const dimensions = (side: number) => ({
+    width: Math.max(1, Math.floor(ref.width * (side / longSide))),
+    height: Math.max(1, Math.floor(ref.height * (side / longSide))),
+  })
+  let hi = Math.min(edge, longSide)
+  let lo = 1
+  if (patchLimit !== undefined) {
+    // Find the largest aspect-preserving size whose rounded 32px grid fits.
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2)
+      const { width, height } = dimensions(mid)
+      if (Math.ceil(width / 32) * Math.ceil(height / 32) <= patchLimit) lo = mid
+      else hi = mid - 1
+    }
   }
-  const scale = Math.sqrt(REQUEST_MAX_PIXELS / pixels)
-  return { width: Math.max(1, Math.floor(ref.width * scale)), height: Math.max(1, Math.floor(ref.height * scale)), maxBytes: REQUEST_MAX_BYTES }
+  return {
+    ...dimensions(hi),
+    maxBytes: byteLimit, // Older DSH attachment services read this field.
+    maxImageBytes: byteLimit,
+    imageTargetBytes: byteLimit,
+  }
 }
 
 function imageHandleText(ref: ImageAttachmentRef, version: RequestImageVersion): string {
@@ -189,20 +229,26 @@ export async function prepareRequestImages(
   messages: readonly HarnessMessage[],
   attachments: AttachmentStore,
   signal?: AbortSignal,
+  { model, system, tools }: Pick<HarnessGenerateOptions, 'model' | 'system' | 'tools'> = { model: '' },
 ): Promise<Map<string, RequestImageVersion>> {
-  const refs = new Map<string, ImageAttachmentRef>()
-  for (const message of messages) {
-    for (const block of message.content) {
-      if (block.type !== 'image') continue
-      const image = block as Extract<HarnessBlock, { type: 'image' }>
-      if (image.offloaded === true) continue
-      if (!refs.has(image.attachment.attachmentId)) refs.set(image.attachment.attachmentId, image.attachment)
-    }
-  }
+  const occurrences = [...retainedImages(messages)]
+  const limits = imageLimits(model, occurrences.length)
+  if (occurrences.length > limits.count) throw new Error(`Magpie: ${model} accepts at most ${limits.count} images per request.`)
+  const patchLimit = /^(?:(?:codex|openai|vercel\/openai)\/)?gpt-6(?:[.-]|$)/i.test(model) ? 30_000 : undefined
+  const refs = new Map(occurrences.map(ref => [ref.attachmentId, ref]))
+  const wanted = occurrences.reduce((sum, ref) => sum + Math.min(ref.bytes, limits.imageBytes), 0)
+  // The wire body includes conversation text, tools, JSON framing and padded base64.
+  const envelopeBytes = Number.isFinite(limits.bodyBytes)
+    ? Buffer.byteLength(JSON.stringify({ messages, system, tools })) + 1024 + 256 * occurrences.length
+    : 0
+  const available = Math.floor((limits.bodyBytes - envelopeBytes) / 4) * 3 - 2 * occurrences.length
+  if (available < occurrences.length) throw new Error(`Magpie: conversation leaves no image space in the ${model} request body.`)
+  const share = Math.min(1, available / Math.max(1, wanted))
   const versions = new Map<string, RequestImageVersion>()
   await Promise.all(
     [...refs.values()].map(async (ref) => {
-      const prepared = await attachments.readImageRequest(ref, requestImageTarget(ref), signal)
+      const bytes = Math.max(1, Math.floor(Math.min(ref.bytes, limits.imageBytes) * share))
+      const prepared = await attachments.readImageRequest(ref, requestImageTarget(ref, limits.edge, bytes, patchLimit), signal)
       versions.set(ref.attachmentId, {
         data: prepared.data,
         mediaType: prepared.mediaType,
@@ -356,7 +402,7 @@ export function toPiContext(options: HarnessGenerateOptions, entryEndpoints: rea
       continue
     }
     for (const block of message.content) {
-      if (block.type === 'image') {
+      if (block.type === 'image' && !(block as { offloaded?: boolean }).offloaded) {
         throw new Error('dsh-magpie-connect: image input requires the attachment service (use toPiContextWithImages)')
       }
       if (block.type === 'file') {
@@ -370,7 +416,8 @@ export function toPiContext(options: HarnessGenerateOptions, entryEndpoints: rea
       .filter((block) => block.type === 'file')
       .map((block) => `[file: ${(block as Extract<HarnessBlock, { type: 'file' }>).attachment.name}]`)
       .join('\n')
-    const combined = [text, fileText].filter((part) => part.length > 0).join('\n')
+    const omitted = message.content.filter((block): block is Extract<HarnessBlock, { type: 'image' }> => block.type === 'image' && block.offloaded === true)
+    const combined = [text, fileText, ...omitted.map(block => offloadedImageText(block.attachment))].filter((part) => part.length > 0).join('\n')
     const results = message.content.filter((block) => block.type === 'tool-result') as Array<
       Extract<HarnessBlock, { type: 'tool-result' }>
     >
@@ -406,7 +453,7 @@ export async function toPiContextWithImages(
 ): Promise<PiContext> {
   const providerId = options.provider
   const assistantApi = assistantApiFor(options, entryEndpoints)
-  const requestImages = await prepareRequestImages(options.messages, attachments, options.signal)
+  const requestImages = await prepareRequestImages(options.messages, attachments, options.signal, options)
   const toolNames = new Map<string, string>()
   const messages: PiMessage[] = []
   for (const message of options.messages) {
